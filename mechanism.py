@@ -1,17 +1,22 @@
-"""Rigid-pad mechanism design. Edit the problem below. All quantities are SI."""
+"""Rigid-pad mechanism design. Edit the problem below. OCC faces in mm. Physical values in SI."""
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import ngsolve as ng
 import numpy as np
 
 import fem
+from density import cone, parameters, project
+from geometry import (
+    body,
+    box,
+    disk,  # noqa: F401
+)
 
 
 @dataclass
 class Pad:
-    region: Callable  # Boolean selector of square cells. All their nodes move rigidly.
+    region: object  # Netgen OCC face in mm
     center: tuple | None = (
         None  # reference point for displacement and moment, default centroid
     )
@@ -36,13 +41,15 @@ class Goal:
 
 
 # ---------- Example: self-guiding inverter ----------
-OUTLINE = 0.001 * np.array([(0, 0), (100, 0), (100, 100), (0, 100)])
-HOLES = []
-H, THICKNESS, RADIUS = 0.00125, 0.005, 0.005
+DOMAIN = box(0, 0, 100, 100)  # subtract holes here, e.g. - disk(50,50,6)
+SOLID = box(0, 0, 5, 10) + box(0, 90, 5, 10)  # or None
+H, THICKNESS, RADIUS = 0.00125, 0.005, 0.004
+MIN_WALL, MIN_GAP = 0.003125, 0.003125
+THRESHOLD_OFFSET = 0.15
+MIRROR_Y = 0.05  # metres, or None to allow asymmetric designs
 OUTPUT_ROTATION = "guided"  # guided, free, or soft
 VOLUME = 0.30  # includes pads and passive solids
-STAGES = (1.0, 2.0, 4.0, 8.0)
-INNER_STEPS = 35
+STAGES = ((1, 36), (2, 30), (4, 26), (8, 24), (16, 22), (24, 24))
 PENALTIES = (3.0, 30.0, 300.0)
 LIMIT_TOL = 1e-5  # normalized
 AMPLIFICATION = None
@@ -53,18 +60,7 @@ def fixed(x, y):  # node selector; can include interior points
     return np.isclose(x, 0) & (abs(y - 0.05) >= 0.04 - 1e-10)
 
 
-def solid(x, y):
-    return (x < 0.005) & (abs(y - 0.05) > 0.04)
-
-
-def void(x, y):
-    return np.zeros_like(x, bool)
-
-
-PADS = {
-    "in": Pad(lambda x, y: (x < 0.005) & (abs(y - 0.05) < 0.005)),
-    "out": Pad(lambda x, y: (x > 0.095) & (abs(y - 0.05) < 0.005)),
-}
+PADS = {"in": Pad(box(0, 45, 5, 10)), "out": Pad(box(95, 45, 5, 10))}
 # Reference point motion: .x, .y (m), .r (counterclockwise radians).
 SPRINGS = {"in.x": 2e6, "out.x": 1e6}
 CASES = {
@@ -97,30 +93,35 @@ DISPLAY = ("drive", "out.x")
 class Model:
     """Static condensation onto rigid translations and rotations of each pad."""
 
-    def __init__(self):
-        b = self.b = fem.Body(fem.mesh_for(OUTLINE, HOLES, H, True), THICKNESS, None)
+    def __init__(self, grid=True, robust=False):
+        b = self.b = body(
+            DOMAIN,
+            SOLID,
+            H,
+            grid,
+            THICKNESS,
+            pads=[pad.region for pad in PADS.values()],
+        )
         self.names = [f"{name}.{axis}" for name in PADS for axis in "xyr"]
         n = b.mesh.nv
         self.R = np.zeros((2 * n, len(self.names)))
-        s, active = fem.masks(b, solid, void)
+        s, active = b.solid, ~b.solid
         locked = np.flatnonzero(fixed(*b.xy.T))
         occupied = set(locked)
         b.lock(locked)
         self.clamps = locked
         self.edges = {}
         for k, (name, pad) in enumerate(PADS.items()):
-            mask = pad.region(*b.center.T)
-            if not mask.any() or np.any(mask & ~(s | active)):
-                raise ValueError(f"Empty pad or void overlap: {name}")
-            s[mask] = True
-            active[mask] = False
-            rows = b.cells[mask]
-            nodes = np.unique(rows)
+            mask = b.tags == f"pad{k}"
+            if not mask.any():
+                raise ValueError(f"Empty pad: {name}")
+            rows = [b.cells[j] for j in np.flatnonzero(mask)]
+            nodes = np.unique(np.concatenate(rows))
             if occupied.intersection(nodes):
                 raise ValueError(f"Pad overlaps support or another pad: {name}")
             occupied.update(nodes)
             b.lock(nodes)
-            edges = np.stack([rows, np.roll(rows, -1, axis=1)], axis=-1).reshape(-1, 2)
+            edges = np.vstack([np.c_[r, np.roll(r, -1)] for r in rows])
             edges, count = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
             self.edges[name] = edges[count == 1]
             center = (
@@ -132,7 +133,10 @@ class Model:
             self.R[nodes, 3 * k + 2] = -y
             self.R[nodes + n, 3 * k + 2] = x
         self.s, self.active = s, active
-        self.F = fem.cone(b, RADIUS)
+        radius, self.etas = parameters(
+            robust, RADIUS, MIN_WALL, MIN_GAP, THRESHOLD_OFFSET
+        )
+        self.F = cone(b, radius)
         self.weights = b.area / b.area.sum()
         self.index = {key: i for i, key in enumerate(self.names)}
         for case in CASES.values():
@@ -154,8 +158,9 @@ class Model:
             if g.mode == "limit" and g.bounds == (None, None):
                 raise ValueError("Missing limits")
             self.index[g.dof]
-        self.labels = ["volume"] + [
-            f"{g.case} {g.dof} {side}"
+        self.labels = ["dilated volume" if robust else "volume"] + [
+            f"η={eta:g} {g.case} {g.dof} {side}"
+            for eta in self.etas
             for g in GOALS
             for side, v in zip(("min", "max"), g.bounds)
             if v is not None
@@ -165,6 +170,22 @@ class Model:
         if DISPLAY[1] not in self.index:
             raise ValueError("Unknown DISPLAY coordinate")
         self.markers(DISPLAY[0])
+        self.mirror = None
+        if MIRROR_Y is not None:
+            from scipy.spatial import cKDTree
+
+            xy = b.center[active]
+            dist, j = cKDTree(xy).query(xy * [1, -1] + [0, 2 * MIRROR_Y])
+            if dist.max() < 1e-9 and np.array_equal(j[j], np.arange(len(j))):
+                self.mirror = j
+            else:
+                import warnings
+
+                warnings.warn(
+                    "Design cells do not mirror exactly. Optimizing the full design."
+                )
+        self.steps = self.evaluations = 0
+        self.check = connectivity(b)
 
     def markers(self, name):
         b = self.b
@@ -191,15 +212,15 @@ class Model:
         K = b.factor(rho, 3.0)
         u, z = b.u.vec, b.z.vec
         modes = self.R.copy()
-        reduced = np.empty((len(self.names), len(self.names)))
+        forces = np.empty_like(modes)
         for i, r in enumerate(self.R.T):
             fem.array(u)[:] = r
             z.data = K * u
+            forces[:, i] = fem.array(z)
             u.data = b.inv * z
             modes[:, i] -= fem.array(u)
-            fem.array(u)[:] = modes[:, i]
-            z.data = K * u
-            reduced[:, i] = self.R.T @ fem.array(z)
+        # R.T K modes = (K R).T modes by symmetry.
+        reduced = forces.T @ modes
         self.modes = modes
         return 0.5 * (reduced + reduced.T)
 
@@ -223,102 +244,182 @@ class Model:
             self.flex[name] = C
             self.q[name] = q + C @ (f - K @ q)
 
-    def evaluate(self, x, beta):
+    def score(self, rho):
         b = self.b
-        raw = self.s.astype(float)
-        raw[self.active] = x
-        t = np.tanh(beta * (self.F @ raw - 0.5))
-        norm = 2 * np.tanh(beta * 0.5)
-        rho = self.rho = 0.5 + t / norm
-        rho[~self.active] = self.s[~self.active]
-        d = self.active * beta * (1 - t * t) / norm
-
-        def pull(g):
-            return (self.F.T @ (g * d))[self.active]
-
         self.responses(rho)
-        self.volume = self.weights @ rho
-        vals = [0.0, self.volume - VOLUME]
-        grads = [np.zeros_like(x), pull(self.weights)]
-        # z = K^-1 e_i in the reduced system. Expand both fields to integrate
-        # -z^T dK u, including the imposed component of the primal displacement.
-        cache = {}
+        vals = [0.0]
+        grads = [np.zeros_like(rho)]
+        # Combine objective sensitivities before expanding the adjoint to nodes.
+        adj = {name: np.zeros_like(q) for name, q in self.q.items()}
+
+        def derivative(case, z):
+            fem.array(b.u.vec)[:] = self.modes @ self.q[case]
+            fem.array(b.z.vec)[:] = self.modes @ z
+            return b.gradient(rho, 3.0)
+
         for g in GOALS:
             i = self.index[g.dof]
-            q = self.q[g.case]
-            v = q[i]
-            key = (g.case, i)
-            if key not in cache:
-                fem.array(b.u.vec)[:] = self.modes @ q
-                fem.array(b.z.vec)[:] = self.modes @ self.flex[g.case][:, i]
-                cache[key] = pull(b.gradient(rho, 3.0))
-            dv = cache[key] / g.scale
+            v = self.q[g.case][i]
+            z = self.flex[g.case][:, i] / g.scale
             error = (v - g.target) / g.scale
             if g.mode == "target":
                 vals[0] += 0.5 * g.weight * error**2
-                grads[0] += g.weight * error * dv
+                adj[g.case] += g.weight * error * z
             elif g.mode != "limit":
                 w = g.weight * (1 if g.mode == "min" else -1)
                 vals[0] += w * error
-                grads[0] += w * dv
-            for sign, limit in zip((-1, 1), g.bounds):
-                if limit is not None:
-                    vals.append(sign * (v - limit) / g.scale)
-                    grads.append(sign * dv)
+                adj[g.case] += w * z
+            if g.bounds != (None, None):
+                dv = derivative(g.case, z)
+                for sign, limit in zip((-1, 1), g.bounds):
+                    if limit is not None:
+                        vals.append(sign * (v - limit) / g.scale)
+                        grads.append(sign * dv)
+        for name, z in adj.items():
+            if np.any(z):
+                grads[0] += derivative(name, z)
         return np.asarray(vals), np.asarray(grads)
 
+    def evaluate(self, x, beta):
+        self.evaluations += 1
+        self.beta = beta
+        raw = self.s.astype(float)
+        raw[self.active] = x
+        t = self.F @ raw
+        # Motion need not vary monotonically with density. Solve every field.
+        # Keep the nominal modes for the live view and animation.
+        fields = {}
+        for eta in sorted(self.etas, key=lambda e: e == 0.5):
+            rho, d = project(t, beta, eta, self.active, self.s)
+            fields[eta] = rho, d, *self.score(rho)
+        self.fields = {e: fields[e][0] for e in self.etas}
+        self.rho = self.fields[0.5]
+        self.volume = self.weights @ self.rho
+        dil, dd, _, _ = fields[self.etas[0]]
+        vals = [self.weights @ dil - VOLUME]
+        grads = [dd * self.weights]
+        obj = []
+        for eta in self.etas:
+            _, d, v, G = fields[eta]
+            obj.append(d * G[0])
+            vals.extend(v[1:])
+            grads.extend(G[1:] * d)
+        self.scores = np.array([fields[e][2][0] for e in self.etas])
+        f = np.r_[self.scores, vals]
+        G = (self.F.T @ np.vstack(obj + grads).T)[self.active].T
+        if not np.isfinite(f).all() or not np.isfinite(G).all():
+            raise ValueError("Nonfinite response. Check supports and connectivity.")
+        return f, G
 
-def optimize(view=None):
+    def symmetric(self, G):
+        # Orthogonal projection onto the subspace of mirror-paired variables.
+        return G if self.mirror is None else 0.5 * (G + G[:, self.mirror])
+
+    def candidate(self, best, cost, x):
+        # Prefer a feasible candidate whose thresholded fields are continuous.
+        if best is not None and not best[0] and cost >= best[1]:
+            return best
+        broken = not all(self.check(r) for r in self.fields.values())
+        if best is None or (broken, cost) < best[:2]:
+            return broken, cost, x.copy()
+        return best
+
+    def report(self, view, f, last=False):
+        self.residual = f[len(self.etas) :]
+        if last:
+            self.flags = [eta for eta, r in self.fields.items() if not self.check(r)]
+        if view is not None:
+            view.show_design(self, np.r_[max(self.scores), self.residual], last)
+
+
+def connectivity(b):
+    """Check edge connectivity and multiple solid sectors at a common vertex."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    pairs, i, j = b.incidence
+
+    def check(rho):
+        solid = np.r_[rho >= 0.5, False]
+        outline = pairs[solid[i] != solid[j]]
+        if np.any(np.bincount(outline.ravel()) > 2):
+            return False
+        link = solid[i] & solid[j]
+        ids = solid.cumsum() - 1
+        n = int(solid.sum())
+        graph = coo_matrix(
+            (np.ones(link.sum()), (ids[i[link]], ids[j[link]])), shape=(n, n)
+        )
+        return connected_components(graph, directed=False, return_labels=False) == 1
+
+    return check
+
+
+def optimize(view=None, grid=True, robust=False):
     """Bounded L-BFGS with an augmented Lagrangian for all inequalities."""
     from scipy.optimize import minimize
 
-    model = Model()
+    model = Model(grid, robust)
+    n = len(model.etas)
     x = np.full(model.active.sum(), VOLUME)
     nc = len(model.labels)
     lam = np.zeros(nc)
 
-    def objective(x):
-        nonlocal best
-        vals, G = model.evaluate(x, beta)
-        if not np.isfinite(vals).all() or not np.isfinite(G).all():
+    scales = np.ones(nc)
+    scales[0] = 10.0
+
+    def evaluate(x):
+        nonlocal best, current, values
+        f, G = model.evaluate(x, beta)
+        # Differentiable worst-case approximation for L-BFGS-B.
+        w = np.exp(12 * (f[:n] - max(f[:n])))
+        cost = max(f[:n]) + np.log(w.mean()) / 12
+        values = np.r_[cost, f[n:]]
+        G = np.vstack([(w / w.sum()) @ G[:n], G[n:]])
+        current = x.copy()
+        if not np.isfinite(values).all() or not np.isfinite(G).all():
             raise ValueError("Nonfinite response: check supports and connectivity")
-        if max(vals[1:]) <= 0 and (best is None or vals[0] < best[0]):
-            best = vals[0], x.copy()
-        if view is not None:
-            view.show_design(model, vals)
-        c = vals[1:] * scales
+        if final and max(values[1:]) <= LIMIT_TOL:
+            best = model.candidate(best, values[0], x)
+        return model.symmetric(G)
+
+    def objective(x):
+        G = evaluate(x)
+        c = values[1:] * scales
         mu = np.maximum(0.0, lam + penalty * c)
-        return vals[0] + (mu @ mu - lam @ lam) / (2 * penalty), G[0] + (
+        return values[0] + (mu @ mu - lam @ lam) / (2 * penalty), G[0] + (
             mu * scales
         ) @ G[1:]
 
-    scales = np.ones(nc)
-    scales[0] = 10.0
-    for beta in STAGES:
-        best = None
-        for penalty in PENALTIES:
+    def accepted(x):
+        model.steps += 1
+        if view is not None:
+            if not np.array_equal(x, current):
+                evaluate(x)
+            model.report(view, np.r_[model.scores, values[1:]])
+
+    for stage, (beta, steps) in enumerate(STAGES):
+        final = stage == len(STAGES) - 1
+        best = current = values = None
+        for penalty in PENALTIES if final else PENALTIES[:2]:
             result = minimize(
                 objective,
                 x,
                 jac=True,
                 method="L-BFGS-B",
                 bounds=[(0.0, 1.0)] * len(x),
-                options={
-                    "maxiter": INNER_STEPS,
-                    "maxcor": 15,
-                    "gtol": 1e-8,
-                    "ftol": 1e-12,
-                },
+                callback=accepted,
+                options={"maxiter": steps, "maxcor": 15, "gtol": 1e-8, "ftol": 1e-12},
             )
             x = result.x
-            values, _ = model.evaluate(x, beta)
+            if not np.array_equal(current, x):
+                evaluate(x)
+            if final and max(values[1:]) <= LIMIT_TOL:
+                break
             lam = np.maximum(0.0, lam + penalty * scales * values[1:])
-    # Prefer the best feasible final-projection iterate if a penalty step crossed a limit.
-    if best is not None and (max(values[1:]) > 0 or best[0] < values[0]):
-        values, _ = model.evaluate(best[1], beta)
-    model.residual = values[1:]
-    if view is not None:
-        view.show_design(model, values, True)
+    if best is not None and not np.array_equal(x, best[2]):
+        evaluate(best[2])
+    model.report(view, np.r_[model.scores, values[1:]], True)
     return model
 
 
@@ -326,28 +427,11 @@ class MechanismView(fem.View):
     def __init__(self):
         case, key = DISPLAY
         unit = "µrad" if key.endswith(".r") else "µm"
-        super().__init__("Mechanism", f"{case} • {key} [{unit}]")
-        self.fig.set_size_inches(12, 6)
-        self.ax.get_subplotspec().get_gridspec().set_width_ratios([1.45, 1])
-        self.graph.remove()
-        grid = (
-            self.fig.axes[0]
-            .get_subplotspec()
-            .get_gridspec()[0, 1]
-            .subgridspec(2, 1, height_ratios=[3, 2])
-        )
-        self.graph = self.fig.add_subplot(grid[0])
-        self.graph.set(xlabel="Evaluation", ylabel=f"{case} • {key} [{unit}]")
-        self.graph.grid(alpha=0.2)
-        (self.line,) = self.graph.plot([], [], color="#10796f")
-        info = self.fig.add_subplot(grid[1])
-        info.axis("off")
-        self.report = info.text(0, 1, "", va="top", family="monospace", fontsize=9)
+        super().__init__("Mechanism", f"{case} • {key} [{unit}]", mechanism=True)
+        self.report = self.info.text(0, 1, "", va="top", family="monospace", fontsize=9)
 
-        self.report.set_in_layout(False)
-
-    def setup(self, b, s, active):
-        super().setup(b, s, active)
+    def setup(self, b):
+        super().setup(b)
         xy = b.xy[self.model.clamps] * 1000
         self.ax.scatter(*xy.T, s=14, color="#159186", zorder=4)
 
@@ -366,20 +450,24 @@ class MechanismView(fem.View):
         self.model = model
         case, key = DISPLAY
         self.violation = max(values[1:]) > LIMIT_TOL
-        self.status = f"Objective {values[0]:.4g}"
+        self.status = f"L-BFGS-B  worst {values[0]:.3g}  β {model.beta:.3g}  {model.evaluations} evals"
         if self.violation:
             self.status += f"\nOver {model.labels[np.argmax(values[1:])]} by {max(values[1:]):.2g} "
-        if last:
+        if last and model.flags:
+            self.violation = True
+            self.status += "\nCheck connectivity at η = " + ", ".join(
+                f"{e:g}" for e in model.flags
+            )
+        elif last:
             self.status += "\n← / →  change load case"
         self.details(case)
         self.update(
             model.b,
-            model.s,
-            model.active,
             model.rho,
             model.q[case][model.index[key]] * 1e6,
             model.volume,
             last,
+            step=model.steps,
         )
 
 
@@ -390,7 +478,14 @@ def animate(view):
     m = view.model
     b = m.b
     visible = m.rho > 0.01
-    cells = b.cells[visible]
+    if isinstance(b.cells, list):
+        # Repeat a triangle's final vertex for one vectorized gather per frame.
+        cells = np.array(
+            [(*row, row[-1]) if len(row) == 3 else row for row in b.cells]
+        )[visible]
+    else:
+        cells = b.cells[visible]
+    nodes = np.unique(cells)
     view.field.set_array(m.rho[visible])
     title = view.ax.get_title()
     view.ax.set_autoscale_on(False)
@@ -403,7 +498,7 @@ def animate(view):
         nonlocal u, scale
         name = cases[index]
         u = (m.modes @ m.q[name]).reshape(2, -1).T
-        peak = np.linalg.norm(u[np.unique(cells)], axis=1).max()
+        peak = np.linalg.norm(u[nodes], axis=1).max()
         scale = (
             AMPLIFICATION
             if AMPLIFICATION is not None
@@ -442,8 +537,6 @@ def animate(view):
         fraction = 0.5 - 0.5 * np.cos(2 * np.pi * frame / frames)
         xy = 1000 * (b.xy + scale * fraction * u)
         view.field.set_verts(xy[cells])
-        for layer, indices in view.overlays:
-            layer.set_verts(xy[indices])
         for line, edges, arrow, delta in view.ports:
             line.set_segments(xy[edges])
             if arrow is not None:
@@ -466,9 +559,9 @@ def animate(view):
 if __name__ == "__main__":
     from threadpoolctl import threadpool_limits
 
-    fem.runtime()
+    args = fem.runtime(mechanism=True)
     view = MechanismView()
     with threadpool_limits(limits=1, user_api="blas"), ng.TaskManager():
-        optimize(view)
+        optimize(view, args.grid, args.robust)
     animate(view)
     view.finish()
